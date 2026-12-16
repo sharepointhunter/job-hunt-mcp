@@ -1,0 +1,10 @@
+mcp[cli]>=2.3,<3
+anthropic>=2.16
+pydantic>=2.7
+httpx>=0.27
+uvicorn>=0.30
+python-dotenv>=1.0
+pytest>=8
+boto3>=1.34
+moto[dynamodb,ssm]>=5
+beautifulsoup4>=4.12

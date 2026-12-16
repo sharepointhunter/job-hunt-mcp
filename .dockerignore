@@ -1,0 +1,10 @@
+.venv
+.git
+.env
+data/*.db
+data/profile.md
+data/profile.example.md
+data/daily
+*.bak
+tests
+__pycache__

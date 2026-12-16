@@ -1,0 +1,9 @@
+[project]
+name = "job-hunt-mcp"
+version = "0.1.0"
+description = "MCP server that exposes an AI job-hunt workflow (search, ATS scoring, Claude resume tailoring, tracking) to any MCP client."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

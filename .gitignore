@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/*.db
+data/profile.md
+data/profile.example.md
+data/daily/
+data/*board_cache.json
+*.bak
+.pytest_cache/
+deploy/*.local.json

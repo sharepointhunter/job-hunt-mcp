@@ -1,0 +1,13 @@
+{
+  "image": "<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/job-hunt-mcp:latest",
+  "containerPort": 8000,
+  "environment": [
+    {"name": "CLAUDE_MODEL", "value": "claude-sonnet-5-5"},
+    {"name": "ALLOWED_HOSTS", "value": "*"}
+  ],
+  "secrets": [
+    {"name": "ANTHROPIC_API_KEY", "valueFrom": "<SECRET_ARN>:ANTHROPIC_API_KEY::"},
+    {"name": "MCP_API_KEY", "valueFrom": "<SECRET_ARN>:MCP_API_KEY::"},
+    {"name": "PROFILE_TEXT", "valueFrom": "<SECRET_ARN>:PROFILE_TEXT::"}
+  ]
+}
