@@ -11,6 +11,7 @@ Every job carries a posted_date (ISO yyyy-mm-dd when known).
 from __future__ import annotations
 
 import html
+import os
 import re
 import threading
 import time
@@ -24,15 +25,29 @@ from .models import Job
 
 _TAG = re.compile(r"<[^>]+>")
 _UA = {"User-Agent": "job-hunt-mcp/0.2 (personal job search)", "Accept": "application/json"}
-WORKDAY_DETAIL_LIMIT = 40   # detail calls per board per search (after the title/location pre-filter)
-WORKDAY_PAGE = 20           # Workday's maximum page size
-WORKDAY_PAGES = 3           # pages per search term: up to 60 results, so local roles are not cut off
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
+# Tunable per environment (the AWS daily function is rate-limited harder than a home connection):
+WORKDAY_DETAIL_LIMIT = int(_env_num("WORKDAY_DETAIL_LIMIT", 40))  # detail calls per board per search
+WORKDAY_PAGE = 20                                                  # Workday's maximum page size
+WORKDAY_PAGES = int(_env_num("WORKDAY_PAGES", 3))                  # pages per search term
+SEARCH_BUDGET_SECONDS = _env_num("SEARCH_BUDGET_SECONDS", 0)       # whole-run time budget (0 = no limit)
+_run_deadline: float | None = None                                 # set by search() when a budget applies
+
+
+def _time_left() -> float:
+    return float("inf") if _run_deadline is None else _run_deadline - time.monotonic()
 last_errors: dict[str, str] = {}   # board -> error from the most recent search (boards are skipped, not fatal)
 
 # All company Workday sites share *.myworkdayjobs.com, which rate-limits by caller IP across tenants.
 # So Workday traffic is throttled globally (not per board), and a 429 pauses every Workday request.
 WORKDAY_WORKERS = 2          # Workday boards searched at the same time
-WORKDAY_MIN_GAP = 0.5        # seconds between any two Workday requests (~2 req/s overall)
+WORKDAY_MIN_GAP = _env_num("WORKDAY_MIN_GAP", 0.5)  # seconds between any two Workday requests (~2 req/s overall)
 WORKDAY_RETRY_COOLDOWN = 20  # seconds to wait before one retry pass over rate-limited Workday boards
 _wd_lock = threading.Lock()
 _wd_next = 0.0
@@ -63,8 +78,8 @@ def _request(client: httpx.Client, method: str, url: str, **kw) -> httpx.Respons
         if workday:
             _workday_slot()
         r = client.request(method, url, **kw)
-        if r.status_code not in (429, 503) or attempt == 3:
-            return r
+        if r.status_code not in (429, 503) or attempt == 3 or _time_left() < 60:
+            return r   # out of retries, or out of run time: report it instead of waiting
         wait = r.headers.get("Retry-After", "")
         pause = min(float(wait), 20) if wait.replace(".", "", 1).isdigit() else 2 * (attempt + 1) ** 2
         if workday:
@@ -137,7 +152,7 @@ def parse_workday(board: str) -> tuple[str, str, str]:
 
 
 Keep = Callable[[str, str, str], bool]   # (title, locations text, posted yyyy-mm-dd or '') -> worth fetching?
-WORKDAY_BOARD_SECONDS = 60                # time budget per company site; a slow site cannot stall the whole run
+WORKDAY_BOARD_SECONDS = _env_num("WORKDAY_BOARD_SECONDS", 60)  # time budget per company site; a slow site cannot stall the whole run
 
 
 def _workday_id(tenant: str, path: str) -> str:
@@ -150,7 +165,7 @@ def fetch_workday(board: str, client: httpx.Client, company: str = "", search_te
     Paging stops when a page has no match (results are relevance-ordered) or the time budget runs out."""
     host, tenant, site = parse_workday(board)
     base = f"https://{host}/wday/cxs/{tenant}/{site}"
-    deadline = time.monotonic() + WORKDAY_BOARD_SECONDS
+    deadline = min(time.monotonic() + WORKDAY_BOARD_SECONDS, time.monotonic() + max(_time_left() - 30, 0))
     postings: dict[str, dict] = {}
     for term in (search_terms or [""])[:8]:
         for page in range(WORKDAY_PAGES):
@@ -176,7 +191,7 @@ def fetch_workday(board: str, client: httpx.Client, company: str = "", search_te
         last_errors[f"workday:{board}"] = f"partial: stopped after {WORKDAY_BOARD_SECONDS}s (site slow or rate-limiting)"
     jobs = []
     for path, p in list(postings.items())[:WORKDAY_DETAIL_LIMIT]:
-        if time.monotonic() > deadline + 30:  # details get a little extra time, then stop
+        if time.monotonic() > deadline + 30 or _time_left() < 20:  # details get a little extra time, then stop
             break
         time.sleep(0.2)  # be polite to the company's career site
         d = _request(client, "GET", f"{base}{path}")
@@ -217,10 +232,15 @@ def search(boards: list[str], keyword: str = "", location: str = "", limit: int 
            companies: dict[str, str] | None = None, search_terms: list[str] | None = None,
            keep: Keep | None = None, skip_ids: frozenset[str] | set[str] = frozenset()) -> list[Job]:
     """boards: list of board entries. companies: optional {board: company name} for nicer labels."""
+    global _run_deadline
     found: list[Job] = []
     last_errors.clear()
+    _run_deadline = time.monotonic() + SEARCH_BUDGET_SECONDS if SEARCH_BUDGET_SECONDS > 0 else None
 
     def one(entry: str) -> list[Job]:
+        if _time_left() < 30:   # run budget used up: skip, report, and let the alert still go out
+            last_errors[entry] = "not searched today: time budget used up (site was rate-limiting)"
+            return []
         try:
             return fetch_board(entry, client, (companies or {}).get(entry, ""), search_terms, keep, skip_ids)
         except (httpx.HTTPError, ValueError, KeyError) as e:  # one bad board must not sink the whole search
@@ -238,11 +258,12 @@ def search(boards: list[str], keyword: str = "", location: str = "", limit: int 
                 results[b] = f.result()
         # one slow retry pass for Workday boards that were rate-limited, after the limit has had time to clear
         limited = [b for b in wd if "429" in last_errors.get(b, "")]
-        if limited:
+        if limited and _time_left() > WORKDAY_RETRY_COOLDOWN + 120:
             time.sleep(WORKDAY_RETRY_COOLDOWN)
             for b in limited:
                 last_errors.pop(b, None)
                 results[b] = one(b)
+    _run_deadline = None
     for b in boards:
         found.extend(results.get(b, []))
     kw, loc = keyword.lower(), location.lower()

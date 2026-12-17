@@ -1,0 +1,1 @@
+{"rules":[{"rulePriority":1,"description":"Keep only the newest 3 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":3},"action":{"type":"expire"}}]}

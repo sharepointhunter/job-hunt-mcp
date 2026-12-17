@@ -22,6 +22,7 @@ def test_events_runs_check_and_formats_email(monkeypatch, tmp_path):
     monkeypatch.setenv("DAILY_MODE", "1")
     monkeypatch.delenv("ALERT_TOPIC_ARN", raising=False)
     monkeypatch.setattr(server, "store", server.Store(tmp_path / "d.db"))
+    monkeypatch.setattr(server, "_save_daily_list", lambda jobs: "")   # never write test jobs to data/daily
     monkeypatch.setattr(server.sources, "search", lambda boards, **kw: [
         Job(job_id="greenhouse:acme:9", title="Principal Site Reliability Engineer", company="Acme",
             location="Atlanta, GA", posted_date="", url="https://x/9", description="Python")])
@@ -72,3 +73,16 @@ def test_migrate_to_dynamo(tmp_path):
         assert cloud.get_plan("pm").status == PlanStatus.approved
         assert cloud.review_status("greenhouse:acme:1") == ReviewStatus.shortlisted
         assert cloud.get_profile() == "resume"
+
+
+def test_search_budget_skips_remaining_boards(monkeypatch):
+    """When the run time budget is used up, remaining boards are skipped and reported, not waited on."""
+    from jobhunt import sources
+
+    monkeypatch.setattr(sources, "SEARCH_BUDGET_SECONDS", 0.01)
+    calls = []
+    monkeypatch.setattr(sources, "fetch_board", lambda entry, *a, **k: calls.append(entry) or [])
+    out = sources.search(["greenhouse:a", "greenhouse:b", "workday:x.wd1.myworkdayjobs.com/t/s"])
+    assert out == [] and calls == []
+    assert all("time budget" in v for v in sources.last_errors.values()) and len(sources.last_errors) == 3
+    assert sources._run_deadline is None   # budget does not leak into the next search
